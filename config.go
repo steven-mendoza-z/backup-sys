@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +27,7 @@ type settings struct {
 	composeDir     string
 	composeEnvFile string
 	project        string
+	lockFile       string
 	directory      string
 	databases      []database
 	provider       string
@@ -62,6 +64,7 @@ func loadSettings() (settings, error) {
 		composeDir:     composeDir,
 		composeEnvFile: env("BACKUP_COMPOSE_ENV_FILE", ""),
 		project:        project,
+		lockFile:       env("BACKUP_LOCK_FILE", defaultLockFile(project)),
 		directory:      env("BACKUP_DIR", "/backups"),
 	}
 	if result.composeEnvFile != "" && !filepath.IsAbs(result.composeEnvFile) {
@@ -110,6 +113,11 @@ func loadSettings() (settings, error) {
 		return settings{}, errorsf("R2_ENDPOINT_URL is required when BACKUP_STORAGE_PROVIDER=r2")
 	}
 	return result, nil
+}
+
+func defaultLockFile(project string) string {
+	hash := sha256.Sum256([]byte(project))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("backup-sys-%x.run.lock", hash[:8]))
 }
 
 func loadDatabase(alias string, executionMode string) (database, error) {

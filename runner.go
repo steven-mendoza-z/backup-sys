@@ -20,6 +20,12 @@ type backupFile struct {
 }
 
 func createBackup(s settings, frequency string) (string, error) {
+	release, err := acquireRunLock(s)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
 	if !frequencyPattern.MatchString(frequency) {
 		return "", fmt.Errorf("frequency must contain only letters, numbers, underscores, or hyphens")
 	}
@@ -77,6 +83,11 @@ func restoreBackup(s settings, timestamp, backupName, frequency string, aliases 
 	if err != nil {
 		return err
 	}
+	release, err := acquireRunLock(s)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := os.MkdirAll(s.directory, 0o750); err != nil {
 		return fmt.Errorf("create backup directory: %w", err)
 	}

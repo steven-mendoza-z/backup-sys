@@ -1,0 +1,354 @@
+name: Deploy backup-sys instance
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Lowercase project identifier
+        required: true
+        type: string
+      environment:
+        description: Lowercase environment identifier, such as dev or prod
+        required: true
+        type: string
+      github_environment:
+        description: Optional GitHub Environment name for approvals/secrets; defaults to environment
+        required: false
+        default: ''
+        type: string
+      host:
+        description: SSH hostname or IPv4 address (port 22)
+        required: true
+        type: string
+      user:
+        description: SSH account with passwordless sudo access
+        required: true
+        type: string
+      ssh_host_fingerprint:
+        description: Expected OpenSSH SHA256 fingerprint for the server host key
+        required: true
+        type: string
+      operation:
+        description: install, backup, or install-and-backup
+        required: false
+        default: install
+        type: string
+      version:
+        description: latest or an exact semantic release tag such as v1.2.3
+        required: false
+        default: latest
+        type: string
+      architecture:
+        description: Target server architecture
+        required: false
+        default: amd64
+        type: string
+      backup_label:
+        description: Optional override for the service profile frequency label
+        required: false
+        default: ''
+        type: string
+      profile_path:
+        description: Caller-repository path to the non-secret service backup profile; required for profile-based installs
+        required: false
+        default: ''
+        type: string
+      interval_seconds:
+        description: Optional override for the profile timer interval in seconds
+        required: false
+        default: ''
+        type: string
+    secrets:
+      ssh_private_key:
+        description: Private key for the target SSH account; pass it from the caller or define it on the selected GitHub Environment
+        required: false
+      backup_config:
+        description: Deprecated complete config secret for legacy installs; use a service profile and profile_secrets
+        required: false
+      profile_secrets:
+        description: Protected UTF-8 KEY=value secrets used by the caller's service profile
+        required: false
+      repository_token:
+        description: Optional token with contents:read access when the source repository is private
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.github_environment || inputs.environment }}
+    concurrency:
+      group: backup-sys-${{ inputs.project }}-${{ inputs.environment }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+    steps:
+      - name: Check out reusable workflow source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: backup-sys-source
+          token: ${{ secrets.repository_token || github.token }}
+          persist-credentials: false
+
+      - name: Check out caller repository for the service profile
+        if: inputs.operation != 'backup' && inputs.profile_path != ''
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: caller-source
+          persist-credentials: false
+
+      - name: Set up Python for profile validation
+        if: inputs.operation != 'backup' && inputs.profile_path != ''
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned profile parser
+        if: inputs.operation != 'backup' && inputs.profile_path != ''
+        run: python -m pip install PyYAML==6.0.2
+
+      - name: Validate inputs and prepare configuration
+        id: prepare
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.project }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          TARGET_HOST: ${{ inputs.host }}
+          TARGET_USER: ${{ inputs.user }}
+          EXPECTED_FINGERPRINT: ${{ inputs.ssh_host_fingerprint }}
+          OPERATION: ${{ inputs.operation }}
+          VERSION: ${{ inputs.version }}
+          ARCHITECTURE: ${{ inputs.architecture }}
+          BACKUP_LABEL_INPUT: ${{ inputs.backup_label }}
+          INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
+          BACKUP_CONFIG: ${{ inputs.operation != 'backup' && secrets.backup_config || '' }}
+          PROFILE_PATH: ${{ inputs.profile_path }}
+          PROFILE_SECRETS: ${{ inputs.operation != 'backup' && secrets.profile_secrets || '' }}
+          SSH_PRIVATE_KEY: ${{ secrets.ssh_private_key }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          [[ -n "$SSH_PRIVATE_KEY" ]] || { echo 'ssh_private_key must be passed or defined in the selected GitHub Environment' >&2; exit 1; }
+          identifier_re='^[a-z0-9][a-z0-9-]{0,31}$'
+          label_re='^[A-Za-z0-9_-]+$'
+          version_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          [[ "$PROJECT" =~ $identifier_re ]] || { echo 'project has invalid format' >&2; exit 1; }
+          [[ "$ENVIRONMENT" =~ $identifier_re ]] || { echo 'environment has invalid format' >&2; exit 1; }
+          [[ "$TARGET_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || { echo 'host must be a DNS name or IPv4 address without a port' >&2; exit 1; }
+          [[ "$TARGET_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]] || { echo 'user has invalid format' >&2; exit 1; }
+          [[ "$EXPECTED_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || { echo 'ssh_host_fingerprint must be SHA256:<43 base64 characters>' >&2; exit 1; }
+          case "$OPERATION" in
+            install|install-and-backup)
+              [[ "$VERSION" == latest || "$VERSION" =~ $version_re ]] || { echo 'version must be latest or a semantic release tag' >&2; exit 1; }
+              [[ "$ARCHITECTURE" == amd64 || "$ARCHITECTURE" == arm64 ]] || { echo 'architecture must be amd64 or arm64' >&2; exit 1; }
+              if [[ -n "$PROFILE_PATH" ]]; then
+                [[ -z "$BACKUP_CONFIG" ]] || { echo 'use either profile_path/profile_secrets or the deprecated backup_config secret, not both' >&2; exit 1; }
+                profile_secrets_file="$RUNNER_TEMP/backup-sys-profile-secrets.env"
+                trap 'rm -f -- "$profile_secrets_file"' EXIT
+                printf '%s' "$PROFILE_SECRETS" > "$profile_secrets_file"
+                chmod 0600 "$profile_secrets_file"
+                python3 backup-sys-source/.github/scripts/build-backup-config.py \
+                  --profile "$PROFILE_PATH" \
+                  --caller-root "$GITHUB_WORKSPACE/caller-source" \
+                  --secrets "$profile_secrets_file" \
+                  --output "$RUNNER_TEMP/backup-sys-config.env" \
+                  --github-output "$GITHUB_OUTPUT"
+                rm -f -- "$profile_secrets_file"
+                python3 backup-sys-source/.github/scripts/validate-backup-config.py "$RUNNER_TEMP/backup-sys-config.env"
+                BACKUP_LABEL=${BACKUP_LABEL_INPUT:-$(sed -n 's/^profile_frequency=//p' "$GITHUB_OUTPUT" | tail -n 1)}
+                PROFILE_INTERVAL=$(sed -n 's/^profile_interval_seconds=//p' "$GITHUB_OUTPUT" | tail -n 1)
+                INTERVAL_SECONDS=${INTERVAL_SECONDS:-$PROFILE_INTERVAL}
+              else
+                [[ -z "$PROFILE_SECRETS" ]] || { echo 'profile_secrets requires profile_path' >&2; exit 1; }
+                [[ -n "$BACKUP_CONFIG" ]] || { echo 'profile_path/profile_secrets are required; legacy backup_config remains supported' >&2; exit 1; }
+                printf '%s' "$BACKUP_CONFIG" > "$RUNNER_TEMP/backup-sys-config.env"
+                chmod 0600 "$RUNNER_TEMP/backup-sys-config.env"
+                python3 backup-sys-source/.github/scripts/validate-backup-config.py "$RUNNER_TEMP/backup-sys-config.env"
+                BACKUP_LABEL=${BACKUP_LABEL_INPUT:-daily}
+                INTERVAL_SECONDS=${INTERVAL_SECONDS:-86400}
+              fi
+              [[ "$INTERVAL_SECONDS" =~ ^[0-9]{4,10}$ ]] && (( 10#$INTERVAL_SECONDS >= 3600 )) || { echo 'interval_seconds must be an integer >= 3600' >&2; exit 1; }
+              [[ "$BACKUP_LABEL" =~ $label_re ]] || { echo 'backup_label has invalid format' >&2; exit 1; }
+              ;;
+            backup)
+              [[ -z "$PROFILE_PATH" && -z "$PROFILE_SECRETS" && -z "$BACKUP_CONFIG" ]] || { echo 'backup operation uses the installed configuration; omit profile and config inputs/secrets' >&2; exit 1; }
+              BACKUP_LABEL=${BACKUP_LABEL_INPUT:-manual}
+              INTERVAL_SECONDS=${INTERVAL_SECONDS:-86400}
+              [[ "$BACKUP_LABEL" =~ $label_re ]] || { echo 'backup_label has invalid format' >&2; exit 1; }
+              ;;
+            *) echo 'operation must be install, backup, or install-and-backup' >&2; exit 1 ;;
+          esac
+          instance_hash=$(printf '%s\0%s' "$PROJECT" "$ENVIRONMENT" | sha256sum | cut -c1-16)
+          printf 'instance_id=%s\n' "${PROJECT}-${ENVIRONMENT}-${instance_hash}" >> "$GITHUB_OUTPUT"
+          profile_service_id=$(sed -n 's/^profile_service_id=//p' "$GITHUB_OUTPUT" | tail -n 1)
+          if [[ -z "$profile_service_id" ]]; then
+            printf 'profile_service_id=%s\n' "$PROJECT" >> "$GITHUB_OUTPUT"
+          fi
+          printf 'backup_label=%s\n' "$BACKUP_LABEL" >> "$GITHUB_OUTPUT"
+          printf 'interval_seconds=%s\n' "$INTERVAL_SECONDS" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve release and verify binary checksum
+        if: inputs.operation != 'backup'
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.repository_token || github.token }}
+          SOURCE_REPOSITORY: ${{ job.workflow_repository }}
+          VERSION: ${{ inputs.version }}
+          ARCHITECTURE: ${{ inputs.architecture }}
+        run: |
+          set -Eeuo pipefail
+          if [[ "$VERSION" == latest ]]; then
+            release_json=$(gh release view --repo "$SOURCE_REPOSITORY" --json tagName,isDraft,isPrerelease)
+          else
+            release_json=$(gh release view "$VERSION" --repo "$SOURCE_REPOSITORY" --json tagName,isDraft,isPrerelease)
+          fi
+          release_tag=$(jq -r '.tagName' <<< "$release_json")
+          version_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          [[ "$release_tag" =~ $version_re ]] || { echo 'selected release has an invalid tag' >&2; exit 1; }
+          [[ $(jq -r '.isDraft' <<< "$release_json") == false ]] || { echo 'selected release is a draft' >&2; exit 1; }
+          if [[ "$VERSION" == latest ]]; then
+            [[ $(jq -r '.isPrerelease' <<< "$release_json") == false ]] || { echo 'latest release unexpectedly resolved to a prerelease' >&2; exit 1; }
+          fi
+          archive="backup-sys-linux-${ARCHITECTURE}.tar.gz"
+          download_dir="$RUNNER_TEMP/backup-sys-release"
+          mkdir -m 0700 -p "$download_dir"
+          gh release download "$release_tag" --repo "$SOURCE_REPOSITORY" \
+            --pattern "$archive" --pattern checksums.txt --dir "$download_dir"
+          awk -v name="$archive" '$2 == name { print; found=1 } END { if (!found) exit 1 }' \
+            "$download_dir/checksums.txt" > "$download_dir/selected-checksum.txt" || {
+              echo 'release checksum file does not contain the selected archive' >&2
+              exit 1
+            }
+          (cd "$download_dir" && sha256sum --check selected-checksum.txt)
+          printf 'tag=%s\n' "$release_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Verify SSH host key, transfer, and run deployment
+        id: deploy
+        shell: bash
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.ssh_private_key }}
+          EXPECTED_FINGERPRINT: ${{ inputs.ssh_host_fingerprint }}
+          TARGET_HOST: ${{ inputs.host }}
+          TARGET_USER: ${{ inputs.user }}
+          PROJECT: ${{ inputs.project }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          OPERATION: ${{ inputs.operation }}
+          BACKUP_LABEL: ${{ steps.prepare.outputs.backup_label }}
+          INTERVAL_SECONDS: ${{ steps.prepare.outputs.interval_seconds }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          INSTANCE_ID: ${{ steps.prepare.outputs.instance_id }}
+          ARCHIVE: backup-sys-linux-${{ inputs.architecture }}.tar.gz
+        run: |
+          set -Eeuo pipefail
+          work_dir=$(mktemp -d "$RUNNER_TEMP/backup-sys-ssh.XXXXXX")
+          chmod 0700 "$work_dir"
+          stage_dir=''
+          cleanup() {
+            if [[ -n "$stage_dir" && "$stage_dir" =~ ^/tmp/backup-sys-${INSTANCE_ID}\.[A-Za-z0-9]{8}$ ]]; then
+              ssh "${ssh_args[@]}" "$ssh_destination" "rm -rf -- '$stage_dir'" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$work_dir" "$RUNNER_TEMP/backup-sys-release"
+            rm -f -- "$RUNNER_TEMP/backup-sys-config.env" "$RUNNER_TEMP/backup-sys-profile-secrets.env"
+          }
+          trap cleanup EXIT
+          key_file="$work_dir/id_key"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$key_file"
+          chmod 0600 "$key_file"
+          ssh-keygen -y -f "$key_file" >/dev/null || { echo 'ssh_private_key is invalid or encrypted keys are unsupported' >&2; exit 1; }
+          candidates="$work_dir/candidates"
+          known_hosts="$work_dir/known_hosts"
+          ssh-keyscan -T 10 -H "$TARGET_HOST" > "$candidates" 2>/dev/null || {
+            echo 'could not retrieve an SSH host key' >&2
+            exit 1
+          }
+          : > "$known_hosts"
+          matched=false
+          while IFS= read -r host_key; do
+            [[ -n "$host_key" && "$host_key" != '#'* ]] || continue
+            printf '%s\n' "$host_key" > "$work_dir/candidate"
+            fingerprint=$(ssh-keygen -lf "$work_dir/candidate" -E sha256 | awk 'NR == 1 {print $2}')
+            if [[ "$fingerprint" == "$EXPECTED_FINGERPRINT" ]]; then
+              printf '%s\n' "$host_key" >> "$known_hosts"
+              matched=true
+            fi
+          done < "$candidates"
+          [[ "$matched" == true ]] || { echo 'SSH host key fingerprint mismatch; no files were transferred' >&2; exit 1; }
+          chmod 0600 "$known_hosts"
+          ssh_args=(-i "$key_file" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15)
+          ssh_destination="${TARGET_USER}@${TARGET_HOST}"
+          stage_dir=$(ssh "${ssh_args[@]}" "$ssh_destination" "umask 077; mktemp -d /tmp/backup-sys-${INSTANCE_ID}.XXXXXXXX")
+          [[ "$stage_dir" =~ ^/tmp/backup-sys-${INSTANCE_ID}\.[A-Za-z0-9]{8}$ ]] || { echo 'remote staging path had an unexpected format' >&2; exit 1; }
+          scp "${ssh_args[@]}" backup-sys-source/.github/scripts/deploy-backup-sys.sh "${ssh_destination}:${stage_dir}/deploy-backup-sys.sh"
+          if [[ "$OPERATION" != backup ]]; then
+            scp "${ssh_args[@]}" "$RUNNER_TEMP/backup-sys-release/$ARCHIVE" "${ssh_destination}:${stage_dir}/backup-sys-linux.tar.gz"
+            scp "${ssh_args[@]}" "$RUNNER_TEMP/backup-sys-config.env" "${ssh_destination}:${stage_dir}/backup.env"
+          fi
+          ssh "${ssh_args[@]}" "$ssh_destination" \
+            "sudo -n true && sudo -n bash '${stage_dir}/deploy-backup-sys.sh' '${stage_dir}' '${OPERATION}' '${PROJECT}' '${ENVIRONMENT}' '${BACKUP_LABEL}' '${INTERVAL_SECONDS}' '${RELEASE_TAG}'"
+
+      - name: Remove temporary backup configuration
+        if: always()
+        shell: bash
+        run: rm -f -- "$RUNNER_TEMP/backup-sys-config.env" "$RUNNER_TEMP/backup-sys-profile-secrets.env"
+
+      - name: Report service execution result
+        if: always()
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.project }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          TARGET_HOST: ${{ inputs.host }}
+          OPERATION: ${{ inputs.operation }}
+          PROFILE_SERVICE_ID: ${{ steps.prepare.outputs.profile_service_id }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          RELEASE_OUTCOME: ${{ steps.release.outcome }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+        run: |
+          set -Eeuo pipefail
+          service="${PROFILE_SERVICE_ID:-$PROJECT}"
+          identifier_re='^[a-z0-9][a-z0-9-]{0,31}$'
+          service_re='^[a-z0-9][a-z0-9_-]{0,62}$'
+          host_re='^[A-Za-z0-9][A-Za-z0-9.-]*$'
+          [[ "$PROJECT" =~ $identifier_re ]] || PROJECT=invalid
+          [[ "$ENVIRONMENT" =~ $identifier_re ]] || ENVIRONMENT=invalid
+          [[ "$service" =~ $service_re ]] || service=unknown
+          [[ "$TARGET_HOST" =~ $host_re ]] || TARGET_HOST=unknown
+          case "$OPERATION" in
+            install|backup|install-and-backup) ;;
+            *) OPERATION=invalid ;;
+          esac
+          timestamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          destination="${PROJECT}/${ENVIRONMENT}@${TARGET_HOST}"
+          if [[ "$PREPARE_OUTCOME" != success ]]; then
+            result=failure
+            error_code=configuration_or_input_validation_failed
+          elif [[ "$OPERATION" != backup && "$RELEASE_OUTCOME" != success ]]; then
+            result=failure
+            error_code=release_resolution_or_checksum_failed
+          elif [[ "$DEPLOY_OUTCOME" != success ]]; then
+            result=failure
+            error_code=ssh_transfer_or_remote_operation_failed
+          else
+            result=success
+            error_code=none
+          fi
+          {
+            echo '## backup-sys execution'
+            echo
+            echo "- Service: \`$service\`"
+            echo "- Environment: \`$ENVIRONMENT\`"
+            echo "- Operation: \`$OPERATION\`"
+            echo "- Timestamp (UTC): \`$timestamp\`"
+            echo "- Destination (host/instance): \`$destination\`"
+            echo "- Result: **$result**"
+            echo "- Error: \`$error_code\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "backup-sys service=$service environment=$ENVIRONMENT timestamp=$timestamp destination=$destination result=$result error=$error_code"

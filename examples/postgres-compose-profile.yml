@@ -1,0 +1,29 @@
+version: 1
+service_id: inventory-api
+
+database:
+  engine: postgresql
+  mode: docker-compose
+  compose:
+    directory: /srv/inventory-api/current
+    file: docker-compose.production.yml
+    env_file: /etc/inventory-api/compose.env
+  databases:
+    - alias: inventory
+      name: inventory
+      user: inventory
+      service: postgres
+      password_env: POSTGRES_PASSWORD
+
+storage:
+  provider: r2
+  bucket: company-backups
+  prefix: purpleblue/central/inventory-api
+  region: auto
+  # Non-secret account endpoint; credentials belong in profile_secrets.
+  endpoint_url: https://account-id.r2.cloudflarestorage.com
+
+policy:
+  frequency: daily
+  interval_seconds: 86400
+  local_retention_count: 3
