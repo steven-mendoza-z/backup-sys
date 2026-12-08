@@ -115,13 +115,14 @@ jobs:
       ssh_private_key: ${{ secrets.BACKUP_SSH_KEY }}
 ```
 
-For production, pin the reusable workflow reference to a reviewed release tag or commit SHA instead of a moving branch. Use `version: latest` to install the latest stable backup-sys release, or a semantic tag such as `v1.2.3` to select a specific release. The release checksum is verified before transfer. `architecture` supports `amd64` and `arm64`.
+For production, pin the reusable workflow reference to a reviewed commit SHA instead of a moving branch. Set `version: source` to build and install the exact commit that provides the pinned reusable workflow; alternatively, use `latest` or a semantic release tag such as `v1.2.3` to install a published binary whose checksum is verified before transfer. `architecture` supports `amd64` and `arm64`. An optional `alert_webhook_url` secret installs a systemd failure notifier; the webhook is never included in notification text or logs.
 
 Operations:
 
 - `install` installs or updates the selected instance and enables its recurring timer without running a backup immediately.
 - `install-and-backup` does the same, then runs an initial backup. If that backup fails, the workflow fails but leaves the recurring timer enabled.
 - `backup` runs a one-off backup using the instance's currently installed binary and configuration. It does not install a version or change the saved configuration. Omit `version`, `architecture`, `interval_seconds`, `profile_path`, `profile_secrets`, and `backup_config`; the default backup label is `manual`.
+- `pre-deploy` runs a one-off backup using the installed instance. For a first deployment, pass `bootstrap_volume`; it succeeds without a backup only when the instance is not installed and that Docker volume does not exist. If the volume exists but backup-sys is absent or misconfigured, it fails closed.
 
 The timer waits five minutes after activation (or reboot) and then uses `interval_seconds` (minimum `3600`) between runs. `backup_label` only names the backup set; it does not set the timer interval. Instance binaries, configuration, systemd units, and local backup data use paths derived from project and environment, so installs for different environments on the same host do not overwrite each other. A fingerprint mismatch aborts before any config or binary is transferred. If the source repository is private, pass `repository_token` with read access to its contents/releases. For Compose mode, set `BACKUP_COMPOSE_DIRECTORY` to the absolute server-side directory containing the Compose file; systemd services do not inherit a deployment shell working directory.
 

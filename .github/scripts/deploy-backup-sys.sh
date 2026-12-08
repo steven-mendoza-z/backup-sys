@@ -6,8 +6,8 @@ if [[ $EUID -ne 0 ]]; then
   echo "installer must run as root (the SSH account needs passwordless sudo)" >&2
   exit 1
 fi
-if [[ $# -ne 7 ]]; then
-  echo "installer expects stage directory, operation, project, environment, backup label, interval, and release tag" >&2
+if [[ $# -ne 8 ]]; then
+  echo "installer expects stage directory, operation, project, environment, backup label, interval, release tag, and bootstrap volume" >&2
   exit 2
 fi
 
@@ -21,9 +21,10 @@ environment=$4
 backup_label=$5
 interval_seconds=$6
 release_tag=$7
+bootstrap_volume=$8
 identifier_re='^[a-z0-9][a-z0-9-]{0,31}$'
 label_re='^[A-Za-z0-9_-]+$'
-version_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+version_re='^(v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?|source-[a-f0-9]{40})$'
 
 [[ $project =~ $identifier_re && $environment =~ $identifier_re ]] || { echo "invalid project/environment identifier" >&2; exit 2; }
 [[ $backup_label =~ $label_re ]] || { echo "invalid backup label" >&2; exit 2; }
@@ -33,6 +34,9 @@ case "$operation" in
     [[ $release_tag =~ $version_re ]] || { echo "invalid release tag" >&2; exit 2; }
     ;;
   backup)
+    ;;
+  pre-deploy)
+    [[ $bootstrap_volume =~ ^[a-z0-9][a-z0-9_-]{0,127}$ ]] || { echo "invalid bootstrap Docker volume" >&2; exit 2; }
     ;;
   *) echo "unsupported operation" >&2; exit 2 ;;
 esac
@@ -94,7 +98,7 @@ check_marker() {
 
 case "$operation" in
   install|install-and-backup)
-    [[ -f "${stage_dir}/backup-sys-linux.tar.gz" && -f "${stage_dir}/backup.env" ]] || { echo "staged release/config is missing" >&2; exit 1; }
+    [[ -f "${stage_dir}/backup-sys-linux.tar.gz" && -f "${stage_dir}/backup.env" && -f "${stage_dir}/backup-sys-alert" ]] || { echo "staged release/config/alert assets are missing" >&2; exit 1; }
     check_marker
     if systemctl is-active --quiet "$timer"; then
       timer_was_active=true
@@ -170,12 +174,24 @@ LOCK_HELPER
     chmod 0600 "$managed_tmp"
     mv -f "$managed_tmp" "$managed_config"
 
+    install -d -o root -g root -m 0755 /usr/local/libexec
+    install -o root -g root -m 0755 "${stage_dir}/backup-sys-alert" /usr/local/libexec/backup-sys-alert
+    if [[ -f "${stage_dir}/alert.env" ]]; then
+      install -o root -g root -m 0600 "${stage_dir}/alert.env" "${config_dir}/alert.env.new"
+      mv -f "${config_dir}/alert.env.new" "${config_dir}/alert.env"
+      on_failure="OnFailure=backup-sys-alert@${instance_id}.service"
+    else
+      rm -f "${config_dir}/alert.env"
+      on_failure=''
+    fi
+
     service_tmp=$(mktemp "/etc/systemd/system/.${service}.XXXXXX")
     cat > "$service_tmp" <<UNIT
 [Unit]
 Description=PostgreSQL backup for ${project}/${environment}
 After=network-online.target
 Wants=network-online.target
+${on_failure}
 
 [Service]
 Type=oneshot
@@ -191,6 +207,7 @@ UNIT
     cat > "$timer_tmp" <<UNIT
 [Unit]
 Description=Scheduled PostgreSQL backup for ${project}/${environment}
+${on_failure}
 
 [Timer]
 OnActiveSec=5min
@@ -203,6 +220,22 @@ WantedBy=timers.target
 UNIT
     chmod 0644 "$timer_tmp"
     mv -f "$timer_tmp" "/etc/systemd/system/${timer}"
+    if [[ -n "$on_failure" ]]; then
+      alert_unit_tmp=$(mktemp "/etc/systemd/system/.backup-sys-alert@.service.XXXXXX")
+      cat > "$alert_unit_tmp" <<'UNIT'
+[Unit]
+Description=Notify about a failed backup-sys unit (%i)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/backup-sys-alert %i
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+UNIT
+      chmod 0644 "$alert_unit_tmp"
+      mv -f "$alert_unit_tmp" /etc/systemd/system/backup-sys-alert@.service
+    fi
     systemctl daemon-reload
     systemctl enable --now "$timer"
     systemctl restart "$timer"
@@ -221,9 +254,16 @@ UNIT
       flock --unlock 8
     fi
     ;;
-  backup)
+  backup|pre-deploy)
     check_marker
-    [[ -f $base_config && -f $managed_config && -x $binary ]] || { echo "backup-sys instance is not installed" >&2; exit 1; }
+    if [[ ! -f $base_config || ! -f $managed_config || ! -x $binary ]]; then
+      if [[ $operation == pre-deploy ]] && ! docker volume inspect "$bootstrap_volume" >/dev/null 2>&1; then
+        echo "Initial deployment: database volume does not exist; pre-deploy backup is not required."
+        exit 0
+      fi
+      echo "backup-sys instance is not installed or its configuration is incomplete" >&2
+      exit 1
+    fi
     run_dir="/run/backup-sys/${instance_id}"
     install -d -o root -g root -m 0700 "$run_dir"
     runtime_env=$(mktemp "${run_dir}/manual.XXXXXX.env")
@@ -235,6 +275,6 @@ UNIT
       --unit="backup-sys-once-${instance_id}-$$" \
       --property="EnvironmentFile=${runtime_env}" \
       "$binary" backup --frequency "$backup_label"
-    echo "One-off backup completed for ${instance_id}."
+    echo "One-off ${operation} backup completed for ${instance_id}."
     ;;
 esac

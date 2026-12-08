@@ -6,12 +6,9 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/backup-sys .
 
-FROM debian:bookworm-slim
+FROM postgres:17.12-bookworm
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates postgresql-client-15 \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system --gid 10001 backup \
+RUN groupadd --system --gid 10001 backup \
     && useradd --system --uid 10001 --gid backup --home-dir /app backup \
     && mkdir -p /app /backups \
     && chown backup:backup /app /backups

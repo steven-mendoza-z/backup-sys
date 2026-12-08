@@ -7,6 +7,11 @@ on:
         description: Lowercase project identifier
         required: true
         type: string
+      service_id:
+        description: Public service identifier used in the execution report
+        required: false
+        default: ''
+        type: string
       environment:
         description: Lowercase environment identifier, such as dev or prod
         required: true
@@ -20,6 +25,11 @@ on:
         description: SSH hostname or IPv4 address (port 22)
         required: true
         type: string
+      port:
+        description: SSH port on the target host
+        required: false
+        default: '22'
+        type: string
       user:
         description: SSH account with passwordless sudo access
         required: true
@@ -29,12 +39,12 @@ on:
         required: true
         type: string
       operation:
-        description: install, backup, or install-and-backup
+        description: install, backup, pre-deploy, or install-and-backup
         required: false
         default: install
         type: string
       version:
-        description: latest or an exact semantic release tag such as v1.2.3
+        description: source commit, latest, or an exact semantic release tag such as v1.2.3
         required: false
         default: latest
         type: string
@@ -58,6 +68,11 @@ on:
         required: false
         default: ''
         type: string
+      bootstrap_volume:
+        description: Docker volume used to detect a first deployment before backup-sys has been installed
+        required: false
+        default: ''
+        type: string
     secrets:
       ssh_private_key:
         description: Private key for the target SSH account; pass it from the caller or define it on the selected GitHub Environment
@@ -67,6 +82,9 @@ on:
         required: false
       profile_secrets:
         description: Protected UTF-8 KEY=value secrets used by the caller's service profile
+        required: false
+      alert_webhook_url:
+        description: Optional HTTPS webhook for systemd timer failures
         required: false
       repository_token:
         description: Optional token with contents:read access when the source repository is private
@@ -96,8 +114,8 @@ jobs:
           persist-credentials: false
 
       - name: Check out caller repository for the service profile
-        if: inputs.operation != 'backup' && inputs.profile_path != ''
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && inputs.profile_path != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.repository }}
           ref: ${{ github.sha }}
@@ -105,13 +123,13 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python for profile validation
-        if: inputs.operation != 'backup' && inputs.profile_path != ''
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && inputs.profile_path != ''
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: '3.12'
 
       - name: Install pinned profile parser
-        if: inputs.operation != 'backup' && inputs.profile_path != ''
+        if: inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && inputs.profile_path != ''
         run: python -m pip install PyYAML==6.0.2
 
       - name: Validate inputs and prepare configuration
@@ -119,8 +137,10 @@ jobs:
         shell: bash
         env:
           PROJECT: ${{ inputs.project }}
+          SERVICE_ID_INPUT: ${{ inputs.service_id }}
           ENVIRONMENT: ${{ inputs.environment }}
           TARGET_HOST: ${{ inputs.host }}
+          TARGET_PORT: ${{ inputs.port }}
           TARGET_USER: ${{ inputs.user }}
           EXPECTED_FINGERPRINT: ${{ inputs.ssh_host_fingerprint }}
           OPERATION: ${{ inputs.operation }}
@@ -128,25 +148,41 @@ jobs:
           ARCHITECTURE: ${{ inputs.architecture }}
           BACKUP_LABEL_INPUT: ${{ inputs.backup_label }}
           INTERVAL_SECONDS: ${{ inputs.interval_seconds }}
-          BACKUP_CONFIG: ${{ inputs.operation != 'backup' && secrets.backup_config || '' }}
+          BOOTSTRAP_VOLUME: ${{ inputs.bootstrap_volume }}
+          BACKUP_CONFIG: ${{ inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && secrets.backup_config || '' }}
           PROFILE_PATH: ${{ inputs.profile_path }}
-          PROFILE_SECRETS: ${{ inputs.operation != 'backup' && secrets.profile_secrets || '' }}
-          SSH_PRIVATE_KEY: ${{ secrets.ssh_private_key }}
+          PROFILE_SECRETS: ${{ inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && secrets.profile_secrets || '' }}
+          ALERT_WEBHOOK_URL: ${{ inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && (secrets.alert_webhook_url || secrets.BACKUP_ALERT_WEBHOOK_URL) || '' }}
+          SSH_PRIVATE_KEY: ${{ secrets.ssh_private_key || secrets.DEPLOY_SSH_PRIVATE_KEY }}
         run: |
           set -Eeuo pipefail
           umask 077
-          [[ -n "$SSH_PRIVATE_KEY" ]] || { echo 'ssh_private_key must be passed or defined in the selected GitHub Environment' >&2; exit 1; }
+          [[ -n "$SSH_PRIVATE_KEY" ]] || { echo 'ssh_private_key must be passed or defined in the selected GitHub Environment as DEPLOY_SSH_PRIVATE_KEY' >&2; exit 1; }
           identifier_re='^[a-z0-9][a-z0-9-]{0,31}$'
+          service_identifier_re='^[a-z0-9][a-z0-9_-]{0,62}$'
           label_re='^[A-Za-z0-9_-]+$'
           version_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
           [[ "$PROJECT" =~ $identifier_re ]] || { echo 'project has invalid format' >&2; exit 1; }
+          [[ -z "$SERVICE_ID_INPUT" || "$SERVICE_ID_INPUT" =~ $service_identifier_re ]] || { echo 'service_id has invalid format' >&2; exit 1; }
           [[ "$ENVIRONMENT" =~ $identifier_re ]] || { echo 'environment has invalid format' >&2; exit 1; }
           [[ "$TARGET_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || { echo 'host must be a DNS name or IPv4 address without a port' >&2; exit 1; }
+          [[ "$TARGET_PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$TARGET_PORT >= 1 && 10#$TARGET_PORT <= 65535 )) || { echo 'port must be between 1 and 65535' >&2; exit 1; }
           [[ "$TARGET_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]*$ ]] || { echo 'user has invalid format' >&2; exit 1; }
           [[ "$EXPECTED_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]] || { echo 'ssh_host_fingerprint must be SHA256:<43 base64 characters>' >&2; exit 1; }
+          if [[ -n "$ALERT_WEBHOOK_URL" ]]; then
+            python3 - "$ALERT_WEBHOOK_URL" <<'PY'
+          import sys
+          from urllib.parse import urlparse
+          value = urlparse(sys.argv[1])
+          if value.scheme != "https" or not value.netloc or value.username or value.password or value.query or value.fragment:
+              raise SystemExit("alert_webhook_url must be a clean HTTPS URL")
+          PY
+            printf 'BACKUP_ALERT_WEBHOOK_URL=%s\n' "$ALERT_WEBHOOK_URL" > "$RUNNER_TEMP/backup-sys-alert.env"
+            chmod 0600 "$RUNNER_TEMP/backup-sys-alert.env"
+          fi
           case "$OPERATION" in
             install|install-and-backup)
-              [[ "$VERSION" == latest || "$VERSION" =~ $version_re ]] || { echo 'version must be latest or a semantic release tag' >&2; exit 1; }
+              [[ "$VERSION" == source || "$VERSION" == latest || "$VERSION" =~ $version_re ]] || { echo 'version must be source, latest, or a semantic release tag' >&2; exit 1; }
               [[ "$ARCHITECTURE" == amd64 || "$ARCHITECTURE" == arm64 ]] || { echo 'architecture must be amd64 or arm64' >&2; exit 1; }
               if [[ -n "$PROFILE_PATH" ]]; then
                 [[ -z "$BACKUP_CONFIG" ]] || { echo 'use either profile_path/profile_secrets or the deprecated backup_config secret, not both' >&2; exit 1; }
@@ -183,19 +219,37 @@ jobs:
               INTERVAL_SECONDS=${INTERVAL_SECONDS:-86400}
               [[ "$BACKUP_LABEL" =~ $label_re ]] || { echo 'backup_label has invalid format' >&2; exit 1; }
               ;;
-            *) echo 'operation must be install, backup, or install-and-backup' >&2; exit 1 ;;
+            pre-deploy)
+              [[ -z "$PROFILE_PATH" && -z "$PROFILE_SECRETS" && -z "$BACKUP_CONFIG" ]] || { echo 'pre-deploy uses the installed configuration; omit profile and config inputs/secrets' >&2; exit 1; }
+              [[ "$BOOTSTRAP_VOLUME" =~ ^[a-z0-9][a-z0-9_-]{0,127}$ ]] || { echo 'bootstrap_volume must be a valid Docker volume name' >&2; exit 1; }
+              BACKUP_LABEL=${BACKUP_LABEL_INPUT:-pre-deploy}
+              INTERVAL_SECONDS=86400
+              [[ "$BACKUP_LABEL" =~ $label_re ]] || { echo 'backup_label has invalid format' >&2; exit 1; }
+              ;;
+            *) echo 'operation must be install, backup, pre-deploy, or install-and-backup' >&2; exit 1 ;;
           esac
           instance_hash=$(printf '%s\0%s' "$PROJECT" "$ENVIRONMENT" | sha256sum | cut -c1-16)
           printf 'instance_id=%s\n' "${PROJECT}-${ENVIRONMENT}-${instance_hash}" >> "$GITHUB_OUTPUT"
           profile_service_id=$(sed -n 's/^profile_service_id=//p' "$GITHUB_OUTPUT" | tail -n 1)
+          if [[ -n "$SERVICE_ID_INPUT" && -n "$profile_service_id" && "$SERVICE_ID_INPUT" != "$profile_service_id" ]]; then
+            echo 'service_id does not match the service profile' >&2
+            exit 1
+          fi
           if [[ -z "$profile_service_id" ]]; then
-            printf 'profile_service_id=%s\n' "$PROJECT" >> "$GITHUB_OUTPUT"
+            profile_service_id=${SERVICE_ID_INPUT:-$PROJECT}
+            printf 'profile_service_id=%s\n' "$profile_service_id" >> "$GITHUB_OUTPUT"
           fi
           printf 'backup_label=%s\n' "$BACKUP_LABEL" >> "$GITHUB_OUTPUT"
           printf 'interval_seconds=%s\n' "$INTERVAL_SECONDS" >> "$GITHUB_OUTPUT"
 
+      - uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32 # v5.0.2
+        if: inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && inputs.version == 'source'
+        with:
+          go-version-file: backup-sys-source/go.mod
+          cache-dependency-path: backup-sys-source/go.sum
+
       - name: Resolve release and verify binary checksum
-        if: inputs.operation != 'backup'
+        if: inputs.operation != 'backup' && inputs.operation != 'pre-deploy'
         id: release
         shell: bash
         env:
@@ -203,8 +257,18 @@ jobs:
           SOURCE_REPOSITORY: ${{ job.workflow_repository }}
           VERSION: ${{ inputs.version }}
           ARCHITECTURE: ${{ inputs.architecture }}
+          WORKFLOW_SOURCE_SHA: ${{ job.workflow_sha }}
         run: |
           set -Eeuo pipefail
+          archive="backup-sys-linux-${ARCHITECTURE}.tar.gz"
+          download_dir="$RUNNER_TEMP/backup-sys-release"
+          mkdir -m 0700 -p "$download_dir"
+          if [[ "$VERSION" == source ]]; then
+            command -v go >/dev/null || { echo 'Go must be installed to build from the pinned source commit' >&2; exit 1; }
+            (cd backup-sys-source && CGO_ENABLED=0 GOOS=linux GOARCH="$ARCHITECTURE" go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$download_dir/backup-sys" .)
+            tar -czf "$download_dir/$archive" -C "$download_dir" backup-sys
+            release_tag="source-${WORKFLOW_SOURCE_SHA}"
+          else
           if [[ "$VERSION" == latest ]]; then
             release_json=$(gh release view --repo "$SOURCE_REPOSITORY" --json tagName,isDraft,isPrerelease)
           else
@@ -217,9 +281,6 @@ jobs:
           if [[ "$VERSION" == latest ]]; then
             [[ $(jq -r '.isPrerelease' <<< "$release_json") == false ]] || { echo 'latest release unexpectedly resolved to a prerelease' >&2; exit 1; }
           fi
-          archive="backup-sys-linux-${ARCHITECTURE}.tar.gz"
-          download_dir="$RUNNER_TEMP/backup-sys-release"
-          mkdir -m 0700 -p "$download_dir"
           gh release download "$release_tag" --repo "$SOURCE_REPOSITORY" \
             --pattern "$archive" --pattern checksums.txt --dir "$download_dir"
           awk -v name="$archive" '$2 == name { print; found=1 } END { if (!found) exit 1 }' \
@@ -228,21 +289,24 @@ jobs:
               exit 1
             }
           (cd "$download_dir" && sha256sum --check selected-checksum.txt)
+          fi
           printf 'tag=%s\n' "$release_tag" >> "$GITHUB_OUTPUT"
 
       - name: Verify SSH host key, transfer, and run deployment
         id: deploy
         shell: bash
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.ssh_private_key }}
+          SSH_PRIVATE_KEY: ${{ secrets.ssh_private_key || secrets.DEPLOY_SSH_PRIVATE_KEY }}
           EXPECTED_FINGERPRINT: ${{ inputs.ssh_host_fingerprint }}
           TARGET_HOST: ${{ inputs.host }}
+          TARGET_PORT: ${{ inputs.port }}
           TARGET_USER: ${{ inputs.user }}
           PROJECT: ${{ inputs.project }}
           ENVIRONMENT: ${{ inputs.environment }}
           OPERATION: ${{ inputs.operation }}
           BACKUP_LABEL: ${{ steps.prepare.outputs.backup_label }}
           INTERVAL_SECONDS: ${{ steps.prepare.outputs.interval_seconds }}
+          BOOTSTRAP_VOLUME: ${{ inputs.bootstrap_volume }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           INSTANCE_ID: ${{ steps.prepare.outputs.instance_id }}
           ARCHIVE: backup-sys-linux-${{ inputs.architecture }}.tar.gz
@@ -256,7 +320,7 @@ jobs:
               ssh "${ssh_args[@]}" "$ssh_destination" "rm -rf -- '$stage_dir'" >/dev/null 2>&1 || true
             fi
             rm -rf -- "$work_dir" "$RUNNER_TEMP/backup-sys-release"
-            rm -f -- "$RUNNER_TEMP/backup-sys-config.env" "$RUNNER_TEMP/backup-sys-profile-secrets.env"
+            rm -f -- "$RUNNER_TEMP/backup-sys-config.env" "$RUNNER_TEMP/backup-sys-profile-secrets.env" "$RUNNER_TEMP/backup-sys-alert.env"
           }
           trap cleanup EXIT
           key_file="$work_dir/id_key"
@@ -265,7 +329,7 @@ jobs:
           ssh-keygen -y -f "$key_file" >/dev/null || { echo 'ssh_private_key is invalid or encrypted keys are unsupported' >&2; exit 1; }
           candidates="$work_dir/candidates"
           known_hosts="$work_dir/known_hosts"
-          ssh-keyscan -T 10 -H "$TARGET_HOST" > "$candidates" 2>/dev/null || {
+          ssh-keyscan -p "$TARGET_PORT" -T 10 -H "$TARGET_HOST" > "$candidates" 2>/dev/null || {
             echo 'could not retrieve an SSH host key' >&2
             exit 1
           }
@@ -282,22 +346,27 @@ jobs:
           done < "$candidates"
           [[ "$matched" == true ]] || { echo 'SSH host key fingerprint mismatch; no files were transferred' >&2; exit 1; }
           chmod 0600 "$known_hosts"
-          ssh_args=(-i "$key_file" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15)
+          ssh_args=(-i "$key_file" -p "$TARGET_PORT" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15)
+          scp_args=(-i "$key_file" -P "$TARGET_PORT" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15)
           ssh_destination="${TARGET_USER}@${TARGET_HOST}"
           stage_dir=$(ssh "${ssh_args[@]}" "$ssh_destination" "umask 077; mktemp -d /tmp/backup-sys-${INSTANCE_ID}.XXXXXXXX")
           [[ "$stage_dir" =~ ^/tmp/backup-sys-${INSTANCE_ID}\.[A-Za-z0-9]{8}$ ]] || { echo 'remote staging path had an unexpected format' >&2; exit 1; }
-          scp "${ssh_args[@]}" backup-sys-source/.github/scripts/deploy-backup-sys.sh "${ssh_destination}:${stage_dir}/deploy-backup-sys.sh"
-          if [[ "$OPERATION" != backup ]]; then
-            scp "${ssh_args[@]}" "$RUNNER_TEMP/backup-sys-release/$ARCHIVE" "${ssh_destination}:${stage_dir}/backup-sys-linux.tar.gz"
-            scp "${ssh_args[@]}" "$RUNNER_TEMP/backup-sys-config.env" "${ssh_destination}:${stage_dir}/backup.env"
+          scp "${scp_args[@]}" backup-sys-source/.github/scripts/deploy-backup-sys.sh "${ssh_destination}:${stage_dir}/deploy-backup-sys.sh"
+          if [[ "$OPERATION" != backup && "$OPERATION" != pre-deploy ]]; then
+            scp "${scp_args[@]}" "$RUNNER_TEMP/backup-sys-release/$ARCHIVE" "${ssh_destination}:${stage_dir}/backup-sys-linux.tar.gz"
+            scp "${scp_args[@]}" "$RUNNER_TEMP/backup-sys-config.env" "${ssh_destination}:${stage_dir}/backup.env"
+            scp "${scp_args[@]}" backup-sys-source/.github/scripts/backup-sys-alert "${ssh_destination}:${stage_dir}/backup-sys-alert"
+            if [[ -f "$RUNNER_TEMP/backup-sys-alert.env" ]]; then
+              scp "${scp_args[@]}" "$RUNNER_TEMP/backup-sys-alert.env" "${ssh_destination}:${stage_dir}/alert.env"
+            fi
           fi
           ssh "${ssh_args[@]}" "$ssh_destination" \
-            "sudo -n true && sudo -n bash '${stage_dir}/deploy-backup-sys.sh' '${stage_dir}' '${OPERATION}' '${PROJECT}' '${ENVIRONMENT}' '${BACKUP_LABEL}' '${INTERVAL_SECONDS}' '${RELEASE_TAG}'"
+            "sudo -n true && sudo -n bash '${stage_dir}/deploy-backup-sys.sh' '${stage_dir}' '${OPERATION}' '${PROJECT}' '${ENVIRONMENT}' '${BACKUP_LABEL}' '${INTERVAL_SECONDS}' '${RELEASE_TAG}' '${BOOTSTRAP_VOLUME}'"
 
       - name: Remove temporary backup configuration
         if: always()
         shell: bash
-        run: rm -f -- "$RUNNER_TEMP/backup-sys-config.env" "$RUNNER_TEMP/backup-sys-profile-secrets.env"
+        run: rm -f -- "$RUNNER_TEMP/backup-sys-config.env" "$RUNNER_TEMP/backup-sys-profile-secrets.env" "$RUNNER_TEMP/backup-sys-alert.env"
 
       - name: Report service execution result
         if: always()
@@ -306,6 +375,7 @@ jobs:
           PROJECT: ${{ inputs.project }}
           ENVIRONMENT: ${{ inputs.environment }}
           TARGET_HOST: ${{ inputs.host }}
+          TARGET_PORT: ${{ inputs.port }}
           OPERATION: ${{ inputs.operation }}
           PROFILE_SERVICE_ID: ${{ steps.prepare.outputs.profile_service_id }}
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
@@ -322,7 +392,7 @@ jobs:
           [[ "$service" =~ $service_re ]] || service=unknown
           [[ "$TARGET_HOST" =~ $host_re ]] || TARGET_HOST=unknown
           case "$OPERATION" in
-            install|backup|install-and-backup) ;;
+            install|backup|pre-deploy|install-and-backup) ;;
             *) OPERATION=invalid ;;
           esac
           timestamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
@@ -330,7 +400,7 @@ jobs:
           if [[ "$PREPARE_OUTCOME" != success ]]; then
             result=failure
             error_code=configuration_or_input_validation_failed
-          elif [[ "$OPERATION" != backup && "$RELEASE_OUTCOME" != success ]]; then
+          elif [[ "$OPERATION" != backup && "$OPERATION" != pre-deploy && "$RELEASE_OUTCOME" != success ]]; then
             result=failure
             error_code=release_resolution_or_checksum_failed
           elif [[ "$DEPLOY_OUTCOME" != success ]]; then

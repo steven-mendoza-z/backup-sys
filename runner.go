@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -55,6 +56,11 @@ func createBackup(s settings, frequency string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer func() {
+		if err := store.close(); err != nil {
+			log.Printf("Close object storage client: %v", err)
+		}
+	}()
 	for _, file := range files {
 		key := filepath.ToSlash(filepath.Join(frequency, file.name))
 		if err := store.upload(file.path, key); err != nil {
@@ -95,6 +101,11 @@ func restoreBackup(s settings, timestamp, backupName, frequency string, aliases 
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err := store.close(); err != nil {
+			log.Printf("Close object storage client: %v", err)
+		}
+	}()
 	if latest {
 		timestamp, err = latestBackupTimestamp(s, store, selected, frequency)
 		if err != nil {
@@ -134,6 +145,9 @@ func restoreBackup(s settings, timestamp, backupName, frequency string, aliases 
 				_ = os.Remove(temporary)
 				return fmt.Errorf("finalize downloaded backup %s: %w", name, err)
 			}
+		}
+		if err := validateBackup(s, db, path); err != nil {
+			return fmt.Errorf("validate backup for database %s: %w", db.alias, err)
 		}
 		files = append(files, backupFile{database: db, path: path, name: name})
 	}
@@ -300,6 +314,22 @@ func restoreDatabase(s settings, db database, source string) error {
 	return nil
 }
 
+func validateBackup(s settings, db database, source string) error {
+	args := []string{"--list"}
+	var input io.Reader
+	if s.executionMode == "docker-compose" {
+		file, err := os.Open(source)
+		if err != nil {
+			return fmt.Errorf("open dump: %w", err)
+		}
+		defer file.Close()
+		input = file
+	} else {
+		args = append(args, source)
+	}
+	return runPostgresCommand(s, db, "pg_restore", input, io.Discard, args...)
+}
+
 func postgresConnectionArgs(s settings, db database) []string {
 	if s.executionMode == "docker-compose" {
 		return nil
@@ -384,11 +414,11 @@ func selectDatabases(s settings, aliases []string) ([]database, error) {
 	}
 	lookup := make(map[string]database, len(s.databases))
 	for _, db := range s.databases {
-		lookup[db.alias] = db
+		lookup[strings.ToLower(db.alias)] = db
 	}
 	selected := make([]database, 0, len(aliases))
 	for _, alias := range aliases {
-		db, ok := lookup[alias]
+		db, ok := lookup[strings.ToLower(alias)]
 		if !ok {
 			return nil, fmt.Errorf("unknown database alias: %s", alias)
 		}
@@ -397,4 +427,4 @@ func selectDatabases(s settings, aliases []string) ([]database, error) {
 	return selected, nil
 }
 
-func errorsIsNotExist(err error) bool { return err == fs.ErrNotExist || os.IsNotExist(err) }
+func errorsIsNotExist(err error) bool { return errors.Is(err, fs.ErrNotExist) }

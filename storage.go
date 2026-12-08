@@ -65,6 +65,13 @@ func newObjectStore(s settings) (*objectStore, error) {
 	return store, nil
 }
 
+func (s *objectStore) close() error {
+	if s.gcs != nil {
+		return s.gcs.Close()
+	}
+	return nil
+}
+
 func (s *objectStore) upload(source, key string) error {
 	if s.settings.provider == "" {
 		return nil
