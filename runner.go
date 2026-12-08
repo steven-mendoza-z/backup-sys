@@ -32,6 +32,15 @@ func createBackup(s settings, frequency string) (string, error) {
 	}
 	timestamp := time.Now().UTC().Format("20060102T150405Z")
 	files := make([]backupFile, 0, len(s.databases))
+	dumpsComplete := false
+	defer func() {
+		if dumpsComplete {
+			return
+		}
+		for _, file := range files {
+			_ = os.Remove(file.path)
+		}
+	}()
 	for _, db := range s.databases {
 		name := fmt.Sprintf("%s-%s-%s.dump", s.project, db.alias, timestamp)
 		path := backupPath(s, frequency, name)
@@ -51,6 +60,12 @@ func createBackup(s settings, frequency string) (string, error) {
 		log.Printf("Created backup for database %s: %s", db.alias, path)
 		files = append(files, backupFile{database: db, path: path, name: name})
 	}
+	dumpsComplete = true
+	for _, db := range s.databases {
+		if err := pruneLocal(s, db, frequency); err != nil {
+			return "", fmt.Errorf("prune local backups for %s: %w", db.alias, err)
+		}
+	}
 
 	store, err := newObjectStore(s)
 	if err != nil {
@@ -68,11 +83,6 @@ func createBackup(s settings, frequency string) (string, error) {
 		}
 		if s.provider != "" {
 			log.Printf("Uploaded backup: %s", key)
-		}
-	}
-	for _, db := range s.databases {
-		if err := pruneLocal(s, db, frequency); err != nil {
-			return "", fmt.Errorf("prune local backups for %s: %w", db.alias, err)
 		}
 	}
 	return timestamp, nil
@@ -166,11 +176,16 @@ func timestampFromBackupName(project string, databases []database, name string) 
 	}
 	stem := strings.TrimSuffix(name, ".dump")
 	for _, db := range databases {
-		prefix := fmt.Sprintf("%s-%s-", project, db.alias)
-		if !strings.HasPrefix(stem, prefix) {
+		projectPrefix := project + "-"
+		if !strings.HasPrefix(stem, projectPrefix) {
 			continue
 		}
-		timestamp := strings.TrimPrefix(stem, prefix)
+		databasePart := strings.TrimPrefix(stem, projectPrefix)
+		databasePrefix := db.alias + "-"
+		if len(databasePart) < len(databasePrefix) || !strings.EqualFold(databasePart[:len(databasePrefix)], databasePrefix) {
+			continue
+		}
+		timestamp := databasePart[len(databasePrefix):]
 		if timestampPattern.MatchString(timestamp) {
 			return timestamp, nil
 		}
@@ -268,23 +283,22 @@ func scheduledBackup(s settings, frequency string) {
 func dumpDatabase(s settings, db database, destination string) error {
 	args := postgresConnectionArgs(s, db)
 	args = append(args, "--username", db.user, "--format=custom", "--no-password")
-	var output io.Writer
-	if s.executionMode == "docker-compose" {
-		file, err := os.OpenFile(destination, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		output = file
-		args = append(args, db.name)
-		commandErr := runPostgresCommand(s, db, "pg_dump", nil, output, args...)
-		closeErr := file.Close()
-		if commandErr != nil {
-			return commandErr
-		}
+	file, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	args = append(args, db.name)
+	commandErr := runPostgresCommand(s, db, "pg_dump", nil, file, args...)
+	closeErr := file.Close()
+	if commandErr != nil {
+		_ = os.Remove(destination)
+		return commandErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(destination)
 		return closeErr
 	}
-	args = append(args, "--file", destination, db.name)
-	return runPostgresCommand(s, db, "pg_dump", nil, output, args...)
+	return nil
 }
 
 func restoreDatabase(s settings, db database, source string) error {

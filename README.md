@@ -174,7 +174,7 @@ Use `backup-sys-linux-arm64.tar.gz` on ARM64 VMs.
 
 ## TCP mode
 
-The default `BACKUP_EXECUTION_MODE=tcp` connects to PostgreSQL over TCP and requires `pg_dump`, `dropdb`, `createdb`, and `pg_restore` on the same host. Use this mode in the Docker image or when PostgreSQL tools are already installed on the VM.
+The default `BACKUP_EXECUTION_MODE=tcp` connects to PostgreSQL over TCP and requires `pg_dump`, `dropdb`, `createdb`, and `pg_restore` on the same host. Use PostgreSQL client tools version 13 or newer because restore uses `dropdb --force`. The `pg_dump` major version must be at least the server's major version; PostgreSQL refuses dumps from a newer server using an older `pg_dump`. Use this mode in the Docker image or when PostgreSQL tools are already installed on the VM.
 
 ## Configuration
 

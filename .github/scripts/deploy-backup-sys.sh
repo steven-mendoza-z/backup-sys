@@ -257,9 +257,22 @@ UNIT
   backup|pre-deploy)
     check_marker
     if [[ ! -f $base_config || ! -f $managed_config || ! -x $binary ]]; then
-      if [[ $operation == pre-deploy ]] && ! docker volume inspect "$bootstrap_volume" >/dev/null 2>&1; then
-        echo "Initial deployment: database volume does not exist; pre-deploy backup is not required."
-        exit 0
+      if [[ $operation == pre-deploy ]]; then
+        if ! existing_volumes=$(docker volume ls --format '{{.Name}}' --filter "name=${bootstrap_volume}"); then
+          echo "could not query Docker volumes; refusing to skip the pre-deploy backup" >&2
+          exit 1
+        fi
+        volume_exists=false
+        while IFS= read -r volume; do
+          if [[ $volume == "$bootstrap_volume" ]]; then
+            volume_exists=true
+            break
+          fi
+        done <<< "$existing_volumes"
+        if [[ $volume_exists == false ]]; then
+          echo "Initial deployment: database volume does not exist; pre-deploy backup is not required."
+          exit 0
+        fi
       fi
       echo "backup-sys instance is not installed or its configuration is incomplete" >&2
       exit 1
