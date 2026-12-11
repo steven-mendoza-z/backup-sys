@@ -23,20 +23,23 @@ on:
         type: string
       host:
         description: SSH hostname or IPv4 address (port 22)
-        required: true
+        required: false
+        default: ''
         type: string
       port:
         description: SSH port on the target host
         required: false
-        default: '22'
+        default: ''
         type: string
       user:
         description: SSH account with passwordless sudo access
-        required: true
+        required: false
+        default: ''
         type: string
       ssh_host_fingerprint:
         description: Expected OpenSSH SHA256 fingerprint for the server host key
-        required: true
+        required: false
+        default: ''
         type: string
       operation:
         description: install, backup, pre-deploy, or install-and-backup
@@ -110,7 +113,7 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           path: backup-sys-source
-          token: ${{ secrets.repository_token || github.token }}
+          token: ${{ secrets.repository_token || secrets.BACKUP_SYS_REPOSITORY_TOKEN || github.token }}
           persist-credentials: false
 
       - name: Check out caller repository for the service profile
@@ -139,10 +142,10 @@ jobs:
           PROJECT: ${{ inputs.project }}
           SERVICE_ID_INPUT: ${{ inputs.service_id }}
           ENVIRONMENT: ${{ inputs.environment }}
-          TARGET_HOST: ${{ inputs.host }}
-          TARGET_PORT: ${{ inputs.port }}
-          TARGET_USER: ${{ inputs.user }}
-          EXPECTED_FINGERPRINT: ${{ inputs.ssh_host_fingerprint }}
+          TARGET_HOST: ${{ inputs.host || vars.DEPLOY_HOST }}
+          TARGET_PORT: ${{ inputs.port || vars.DEPLOY_SSH_PORT || '22' }}
+          TARGET_USER: ${{ inputs.user || vars.DEPLOY_USER }}
+          EXPECTED_FINGERPRINT: ${{ inputs.ssh_host_fingerprint || vars.DEPLOY_SSH_FINGERPRINT }}
           OPERATION: ${{ inputs.operation }}
           VERSION: ${{ inputs.version }}
           ARCHITECTURE: ${{ inputs.architecture }}
@@ -151,7 +154,7 @@ jobs:
           BOOTSTRAP_VOLUME: ${{ inputs.bootstrap_volume }}
           BACKUP_CONFIG: ${{ inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && secrets.backup_config || '' }}
           PROFILE_PATH: ${{ inputs.profile_path }}
-          PROFILE_SECRETS: ${{ inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && secrets.profile_secrets || '' }}
+          PROFILE_SECRETS: ${{ inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && (secrets.profile_secrets || secrets.BACKUP_PROFILE_SECRETS) || '' }}
           ALERT_WEBHOOK_URL: ${{ inputs.operation != 'backup' && inputs.operation != 'pre-deploy' && (secrets.alert_webhook_url || secrets.BACKUP_ALERT_WEBHOOK_URL) || '' }}
           SSH_PRIVATE_KEY: ${{ secrets.ssh_private_key || secrets.DEPLOY_SSH_PRIVATE_KEY }}
         run: |
@@ -297,10 +300,10 @@ jobs:
         shell: bash
         env:
           SSH_PRIVATE_KEY: ${{ secrets.ssh_private_key || secrets.DEPLOY_SSH_PRIVATE_KEY }}
-          EXPECTED_FINGERPRINT: ${{ inputs.ssh_host_fingerprint }}
-          TARGET_HOST: ${{ inputs.host }}
-          TARGET_PORT: ${{ inputs.port }}
-          TARGET_USER: ${{ inputs.user }}
+          EXPECTED_FINGERPRINT: ${{ inputs.ssh_host_fingerprint || vars.DEPLOY_SSH_FINGERPRINT }}
+          TARGET_HOST: ${{ inputs.host || vars.DEPLOY_HOST }}
+          TARGET_PORT: ${{ inputs.port || vars.DEPLOY_SSH_PORT || '22' }}
+          TARGET_USER: ${{ inputs.user || vars.DEPLOY_USER }}
           PROJECT: ${{ inputs.project }}
           ENVIRONMENT: ${{ inputs.environment }}
           OPERATION: ${{ inputs.operation }}
@@ -374,8 +377,8 @@ jobs:
         env:
           PROJECT: ${{ inputs.project }}
           ENVIRONMENT: ${{ inputs.environment }}
-          TARGET_HOST: ${{ inputs.host }}
-          TARGET_PORT: ${{ inputs.port }}
+          TARGET_HOST: ${{ inputs.host || vars.DEPLOY_HOST }}
+          TARGET_PORT: ${{ inputs.port || vars.DEPLOY_SSH_PORT || '22' }}
           OPERATION: ${{ inputs.operation }}
           PROFILE_SERVICE_ID: ${{ steps.prepare.outputs.profile_service_id }}
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
