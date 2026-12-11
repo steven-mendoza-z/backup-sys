@@ -17,7 +17,7 @@ The target host must be Linux with systemd and SSH on port 22. The SSH account m
 
 For each service, commit a non-secret YAML profile to the caller repository and store its credentials as protected GitHub Environment secrets. Configure an Actions environment whose name matches `environment` (for example, `prod`) in the consuming repository, or set `github_environment` to a service-specific environment name (for example, `iam-prod`). The reusable workflow binds its deployment job to that environment, so its approvals and protected secrets apply before deployment. It checks out the caller commit, validates the profile, combines it with `profile_secrets`, then sends the generated config to the host with restrictive permissions. Passwords, storage keys, tokens, and other credentials must not be committed in the profile. The older complete `backup_config` secret remains supported for migration, but new integrations should use profiles.
 
-The SSH private key and profile secrets should be protected GitHub Actions secrets. The fingerprint should be a repository or environment variable containing the expected SHA-256 host key fingerprint, obtained from a trusted source. For example, on the server:
+The SSH private key and profile secrets should be protected GitHub Actions secrets. The SSH key may be an unencrypted OpenSSH/PEM private key or Base64-encoded text of that key; encrypted keys are not supported. The fingerprint should be a repository or environment variable containing the expected SHA-256 host key fingerprint, obtained from a trusted source. For example, on the server:
 
 ```sh
 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256

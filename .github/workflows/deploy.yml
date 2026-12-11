@@ -327,9 +327,18 @@ jobs:
           }
           trap cleanup EXIT
           key_file="$work_dir/id_key"
-          printf '%s\n' "$SSH_PRIVATE_KEY" > "$key_file"
+          key_contents="$SSH_PRIVATE_KEY"
+          if [[ "$key_contents" == LS0t* ]]; then
+            key_contents=$(printf '%s' "$key_contents" | base64 --decode) || {
+              echo 'ssh_private_key is not valid Base64' >&2
+              exit 1
+            }
+          fi
+          key_contents="${key_contents//\\n/$'\n'}"
+          key_contents="${key_contents//$'\r'/}"
+          printf '%s\n' "$key_contents" > "$key_file"
           chmod 0600 "$key_file"
-          ssh-keygen -y -f "$key_file" >/dev/null || { echo 'ssh_private_key is invalid or encrypted keys are unsupported' >&2; exit 1; }
+          ssh-keygen -y -f "$key_file" >/dev/null || { echo 'ssh_private_key must be a valid, unencrypted OpenSSH or PEM private key (raw or Base64 encoded)' >&2; exit 1; }
           candidates="$work_dir/candidates"
           known_hosts="$work_dir/known_hosts"
           ssh-keyscan -p "$TARGET_PORT" -T 10 -H "$TARGET_HOST" > "$candidates" 2>/dev/null || {
